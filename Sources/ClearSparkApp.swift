@@ -87,14 +87,12 @@ struct MenuBarMonitorView: View {
                     Label("一键扫描", systemImage: "sparkles")
                         .frame(maxWidth: .infinity)
                 }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.regular)
+                .buttonStyle(CSPrimaryButtonStyle())
 
-                Button("打开主窗口") {
+                Button("主窗口") {
                     vm.activateMainWindow()
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.regular)
+                .buttonStyle(CSSecondaryButtonStyle())
             }
 
             HStack {
@@ -254,12 +252,8 @@ struct DashboardView: View {
                         vm.startSmartScan()
                     } label: {
                         Label(vm.isScanningClean ? "正在扫描..." : "开始智能扫描", systemImage: "sparkles")
-                            .font(.system(size: 13, weight: .semibold))
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 4)
                     }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.large)
+                    .buttonStyle(CSPrimaryButtonStyle())
                     .disabled(vm.isScanningClean)
                 }
 
@@ -272,7 +266,7 @@ struct DashboardView: View {
                             Spacer()
                             Text("可用 \(vm.diskUsage.availableText)")
                                 .font(.system(size: 14, weight: .semibold).monospacedDigit())
-                                .foregroundStyle(CSTheme.safe)
+                                .foregroundStyle(.primary)
                             Text("/ \(vm.diskUsage.totalText)")
                                 .font(.callout.monospacedDigit())
                                 .foregroundStyle(.secondary)
@@ -285,9 +279,9 @@ struct DashboardView: View {
                         )
 
                         HStack(spacing: 18) {
-                            CSInlineStat(dotColor: Color.primary.opacity(0.35), label: "已使用", value: vm.diskUsage.usedText)
-                            CSInlineStat(dotColor: CSTheme.accent, label: "可释放缓存", value: cleanableText)
-                            CSInlineStat(dotColor: Color.primary.opacity(0.12), label: "剩余可用", value: vm.diskUsage.availableText)
+                            CSInlineStat(dotColor: CSTheme.storageUsed, label: "已使用", value: vm.diskUsage.usedText)
+                            CSInlineStat(dotColor: CSTheme.storageCleanable, label: "可释放缓存", value: cleanableText)
+                            CSInlineStat(dotColor: Color.primary.opacity(0.14), label: "剩余可用", value: vm.diskUsage.availableText)
                             Spacer()
                         }
 
@@ -295,12 +289,12 @@ struct DashboardView: View {
 
                         HStack(spacing: 24) {
                             CSInlineStat(
-                                dotColor: vm.metrics.cpuUsagePercent > 80 ? CSTheme.danger : CSTheme.accent,
+                                dotColor: vm.metrics.cpuUsagePercent > 80 ? CSTheme.danger : Color.primary.opacity(0.45),
                                 label: "CPU 负载",
                                 value: String(format: "%.1f%%", vm.metrics.cpuUsagePercent)
                             )
                             CSInlineStat(
-                                dotColor: vm.metrics.memoryRatio > 0.85 ? CSTheme.caution : CSTheme.safe,
+                                dotColor: vm.metrics.memoryRatio > 0.85 ? CSTheme.caution : Color.primary.opacity(0.45),
                                 label: "内存占用",
                                 value: "\(vm.metrics.memoryUsedText) / \(vm.metrics.memoryTotalText)"
                             )
@@ -347,7 +341,6 @@ struct DashboardView: View {
                         VStack(spacing: 2) {
                             CSActionRow(
                                 icon: "sparkles",
-                                tint: CSTheme.accent,
                                 title: "智能清理引擎",
                                 subtitle: "分类扫描系统缓存、Xcode / Homebrew / npm 与本地 AI 缓存，默认仅勾选安全项",
                                 trailingMeta: vm.cleanItems.isEmpty ? "去扫描" : "\(vm.cleanItems.count) 项 · \(cleanableText)",
@@ -362,7 +355,6 @@ struct DashboardView: View {
 
                             CSActionRow(
                                 icon: "shippingbox",
-                                tint: Color.indigo,
                                 title: "应用深度卸载",
                                 subtitle: "列出 /Applications 第三方应用并自动关联 ~/Library 残留，整套移入废纸篓",
                                 trailingMeta: vm.installedApps.isEmpty ? "查看列表" : "\(vm.installedApps.count) 个应用",
@@ -377,7 +369,6 @@ struct DashboardView: View {
 
                             CSActionRow(
                                 icon: "brain.head.profile",
-                                tint: CSTheme.safe,
                                 title: "AI 防误删评估",
                                 subtitle: "直连本地免费 Ollama 或云端模型，删除前用人话解释目录用途与影响",
                                 trailingMeta: vm.aiConfig.modelName,
@@ -391,7 +382,6 @@ struct DashboardView: View {
 
                             CSActionRow(
                                 icon: "checkmark.shield",
-                                tint: .secondary,
                                 title: "硬编码安全护栏与开源合规",
                                 subtitle: "锁定桌面、文稿、照片库、SSH 密钥与钥匙串，绝不执行静默永久删除",
                                 trailingMeta: "v1.0.0",
@@ -433,24 +423,26 @@ struct SmartCleanView: View {
                 }
                 Spacer()
                 Button("仅选安全项") { vm.selectSafeItemsOnly() }
+                    .buttonStyle(CSSecondaryButtonStyle())
                     .disabled(vm.cleanItems.isEmpty || vm.isScanningClean)
                 Button("清空勾选") { vm.clearSelection() }
+                    .buttonStyle(CSSecondaryButtonStyle())
                     .disabled(vm.cleanItems.isEmpty || vm.isScanningClean)
 
                 if vm.isScanningClean {
-                    Button(role: .destructive) {
+                    Button {
                         vm.cancelSmartScan()
                     } label: {
                         Label("取消扫描", systemImage: "xmark.circle")
                     }
-                    .buttonStyle(.bordered)
+                    .buttonStyle(CSSecondaryButtonStyle())
                 } else {
                     Button {
                         vm.startSmartScan()
                     } label: {
                         Label("重新扫描", systemImage: "magnifyingglass")
                     }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(CSPrimaryButtonStyle())
                     .disabled(vm.isCleaning)
                 }
             }
@@ -577,10 +569,8 @@ struct SmartCleanView: View {
                     vm.showCleanConfirm = true
                 } label: {
                     Label(vm.isCleaning ? "正在移入废纸篓..." : "移入废纸篓", systemImage: "trash")
-                        .padding(.horizontal, 6)
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(CSTheme.danger)
+                .buttonStyle(CSPrimaryButtonStyle(destructive: true))
                 .disabled(vm.selectedCleanItems.isEmpty || vm.isCleaning)
             }
             .padding(.horizontal, 20)
@@ -759,13 +749,13 @@ struct UninstallerView: View {
                         Button("在访达中显示") {
                             vm.revealInFinder(app.appPath)
                         }
-                        Button(role: .destructive) {
+                        .buttonStyle(CSSecondaryButtonStyle())
+                        Button {
                             vm.showUninstallConfirm = true
                         } label: {
                             Label("移入废纸篓", systemImage: "trash")
                         }
-                        .buttonStyle(.borderedProminent)
-                        .tint(CSTheme.danger)
+                        .buttonStyle(CSPrimaryButtonStyle(destructive: true))
                     }
                     .padding(20)
 
@@ -881,14 +871,14 @@ struct AIAdvisorView: View {
                     } label: {
                         Label(vm.showAISettings ? "收起设置" : "模型设置", systemImage: "slider.horizontal.3")
                     }
-                    .buttonStyle(.bordered)
+                    .buttonStyle(CSSecondaryButtonStyle())
 
                     Button {
                         vm.copyAIReviewPrompt(for: vm.inspectedItem)
                     } label: {
                         Label("复制提示词", systemImage: "doc.on.doc")
                     }
-                    .buttonStyle(.bordered)
+                    .buttonStyle(CSSecondaryButtonStyle())
                 }
 
                 // 内联可折叠 AI 引擎配置
@@ -951,7 +941,7 @@ struct AIAdvisorView: View {
                                 Button("保存配置") {
                                     vm.saveAIConfig()
                                 }
-                                .buttonStyle(.borderedProminent)
+                                .buttonStyle(CSPrimaryButtonStyle())
                             }
                         }
                     }
@@ -994,18 +984,18 @@ struct AIAdvisorView: View {
                                         systemImage: "sparkles"
                                     )
                                 }
-                                .buttonStyle(.borderedProminent)
+                                .buttonStyle(CSPrimaryButtonStyle())
                                 .disabled(vm.isAnalyzingAI)
 
                                 Button("在访达中打开") {
                                     vm.revealInFinder(item.path)
                                 }
-                                .buttonStyle(.bordered)
+                                .buttonStyle(CSSecondaryButtonStyle())
 
                                 Button("切换模型") {
                                     vm.showAISettings = true
                                 }
-                                .buttonStyle(.bordered)
+                                .buttonStyle(CSSecondaryButtonStyle())
                             }
 
                             if vm.isAnalyzingAI {
