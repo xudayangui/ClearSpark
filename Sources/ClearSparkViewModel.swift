@@ -33,6 +33,8 @@ final class ClearSparkViewModel: ObservableObject {
     @Published var isAnalyzingAI: Bool = false
     @Published var aiErrorText: String? = nil
     @Published var showAISettings: Bool = false
+    @Published var hoveredActionId: String? = nil
+    @Published var hoveredCleanItemId: String? = nil
     @Published var copiedToast: String? = nil
 
     private let monitor = SystemMonitor()
@@ -81,16 +83,15 @@ final class ClearSparkViewModel: ObservableObject {
     func startMonitoring() {
         guard monitorTask == nil else { return }
         let mon = monitor
-        monitorTask = Task.detached(priority: .utility) { [weak self] in
+        monitorTask = Task { [weak self] in
             // 首次采样初始化 CPU 基线，间隔 0.4s 取真实读数
-            _ = mon.sample()
+            _ = await Task.detached(priority: .utility) { mon.sample() }.value
             try? await Task.sleep(nanoseconds: 400_000_000)
             while !Task.isCancelled {
-                let sample = mon.sample()
-                await MainActor.run {
-                    self?.metrics = sample
-                    self?.diskUsage = sample.disk
-                }
+                let sample = await Task.detached(priority: .utility) { mon.sample() }.value
+                guard let self else { break }
+                self.metrics = sample
+                self.diskUsage = sample.disk
                 try? await Task.sleep(nanoseconds: 3_000_000_000)
             }
         }
@@ -110,24 +111,26 @@ final class ClearSparkViewModel: ObservableObject {
         scanStatusText = "正在初始化扫描目录..."
         lastSummary = nil
 
-        scanTask = Task.detached(priority: .userInitiated) { [weak self] in
-            let items = ScannerEngine.scanCleanableItems { progress, label in
-                Task { @MainActor [weak self] in
-                    self?.scanProgress = progress
-                    self?.scanStatusText = label
-                }
+        let progressHandler: @Sendable (Double, String) -> Void = { [weak self] progress, label in
+            Task { @MainActor in
+                self?.scanProgress = progress
+                self?.scanStatusText = label
             }
+        }
+
+        scanTask = Task { [weak self] in
+            let items = await Task.detached(priority: .userInitiated) {
+                ScannerEngine.scanCleanableItems(onProgress: progressHandler)
+            }.value
             let cancelled = Task.isCancelled
-            await MainActor.run { [weak self] in
-                guard let self else { return }
-                self.cleanItems = items
-                self.isScanningClean = false
-                self.scanTask = nil
-                self.scanStatusText = cancelled ? "已取消扫描（保留已扫描结果）" : "扫描完成"
-                self.refreshSystemStatus()
-                if self.inspectedItem == nil {
-                    self.inspectedItem = items.first
-                }
+            guard let self else { return }
+            self.cleanItems = items
+            self.isScanningClean = false
+            self.scanTask = nil
+            self.scanStatusText = cancelled ? "已取消扫描（保留已扫描结果）" : "扫描完成"
+            self.refreshSystemStatus()
+            if self.inspectedItem == nil {
+                self.inspectedItem = items.first
             }
         }
     }
