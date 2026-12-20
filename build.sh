@@ -3,30 +3,49 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")" && pwd)"
 APP_NAME="ClearSpark"
+APP_VERSION="${APP_VERSION:-1.0.0}"
+BUNDLE_ID="${BUNDLE_ID:-io.clearspark.app}"
+ARCH="$(uname -m)"
 APP_BUNDLE="$ROOT_DIR/$APP_NAME.app"
 CONTENTS="$APP_BUNDLE/Contents"
 MACOS_DIR="$CONTENTS/MacOS"
 RESOURCES_DIR="$CONTENTS/Resources"
+DIST_DIR="$ROOT_DIR/dist"
+BUILD_DMG="${BUILD_DMG:-0}"
+
+if [[ "${1:-}" == "--dmg" ]]; then
+  BUILD_DMG=1
+fi
+
+MODULE_CACHE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/clearspark-cache.XXXXXX")"
+DMG_STAGING_DIR=""
+cleanup() {
+  rm -rf "$MODULE_CACHE_DIR"
+  if [[ -n "$DMG_STAGING_DIR" && -d "$DMG_STAGING_DIR" ]]; then
+    rm -rf "$DMG_STAGING_DIR"
+  fi
+}
+trap cleanup EXIT
 
 echo "==> 清理旧构建产物..."
 rm -rf "$APP_BUNDLE" "$ROOT_DIR/.AppIcon.iconset" "$ROOT_DIR/AppIcon.iconset"
 mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
 
-echo "==> 编译原生 SwiftUI 应用..."
-mkdir -p /tmp/clearspark-module-cache
+echo "==> 编译原生 SwiftUI 应用 ($ARCH)..."
 swiftc \
   -O \
   -parse-as-library \
-  -module-cache-path /tmp/clearspark-module-cache \
+  -module-cache-path "$MODULE_CACHE_DIR" \
   -framework SwiftUI \
   -framework AppKit \
+  -framework Security \
   "$ROOT_DIR/Sources/"*.swift \
   -o "$MACOS_DIR/$APP_NAME"
 
 echo "==> 生成应用图标 (AppIcon.icns)..."
 rm -rf "$ROOT_DIR/AppIcon.iconset"
 
-swift -module-cache-path /tmp/clearspark-module-cache - "$RESOURCES_DIR/AppIcon.icns" <<'SWIFT'
+swift -module-cache-path "$MODULE_CACHE_DIR" - "$RESOURCES_DIR/AppIcon.icns" <<'SWIFT'
 import AppKit
 import Foundation
 
@@ -117,7 +136,7 @@ try icns.write(to: URL(fileURLWithPath: outPath))
 SWIFT
 
 echo "==> 写入 Info.plist..."
-cat > "$CONTENTS/Info.plist" <<'PLIST'
+cat > "$CONTENTS/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -129,7 +148,7 @@ cat > "$CONTENTS/Info.plist" <<'PLIST'
     <key>CFBundleIconFile</key>
     <string>AppIcon</string>
     <key>CFBundleIdentifier</key>
-    <string>com.dayangui.clearspark</string>
+    <string>${BUNDLE_ID}</string>
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleName</key>
@@ -139,7 +158,7 @@ cat > "$CONTENTS/Info.plist" <<'PLIST'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.0.0</string>
+    <string>${APP_VERSION}</string>
     <key>CFBundleVersion</key>
     <string>1</string>
     <key>LSMinimumSystemVersion</key>
@@ -147,7 +166,7 @@ cat > "$CONTENTS/Info.plist" <<'PLIST'
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSHumanReadableCopyright</key>
-    <string>Copyright © 2026 ClearSpark. All rights reserved.</string>
+    <string>Copyright © 2026 ClearSpark Contributors. Licensed under MIT.</string>
 </dict>
 </plist>
 PLIST
@@ -157,3 +176,27 @@ codesign --force --deep --sign - "$APP_BUNDLE"
 
 echo "==> 构建完成: $APP_BUNDLE"
 ls -lh "$MACOS_DIR/$APP_NAME"
+
+if [[ "$BUILD_DMG" == "1" ]]; then
+  echo "==> 打包分发安装包 (DMG & ZIP)..."
+  mkdir -p "$DIST_DIR"
+  DMG_NAME="${APP_NAME}-v${APP_VERSION}-macOS-${ARCH}.dmg"
+  ZIP_NAME="${APP_NAME}-v${APP_VERSION}-macOS-${ARCH}.zip"
+  rm -f "$DIST_DIR/$DMG_NAME" "$DIST_DIR/$ZIP_NAME"
+
+  DMG_STAGING_DIR="$(mktemp -d "${TMPDIR:-/tmp}/clearspark-dmg.XXXXXX")"
+  cp -R "$APP_BUNDLE" "$DMG_STAGING_DIR/"
+  ln -s /Applications "$DMG_STAGING_DIR/Applications"
+
+  hdiutil create \
+    -volname "$APP_NAME $APP_VERSION" \
+    -srcfolder "$DMG_STAGING_DIR" \
+    -ov \
+    -format UDZO \
+    "$DIST_DIR/$DMG_NAME" >/dev/null
+
+  ditto -c -k --sequesterRsrc --keepParent "$APP_BUNDLE" "$DIST_DIR/$ZIP_NAME"
+
+  echo "==> 分发包已生成:"
+  ls -lh "$DIST_DIR/$DMG_NAME" "$DIST_DIR/$ZIP_NAME"
+fi

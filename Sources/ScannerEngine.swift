@@ -1,5 +1,22 @@
 import Foundation
 
+final class ScanCancellationToken: @unchecked Sendable {
+    private let lock = NSLock()
+    private var cancelled = false
+
+    var isCancelled: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return cancelled
+    }
+
+    func cancel() {
+        lock.lock()
+        cancelled = true
+        lock.unlock()
+    }
+}
+
 enum ScannerEngine {
     /// 硬编码安全护栏：无论任何逻辑都绝不允许触碰的用户核心目录
     private static let protectedSubpaths: [String] = [
@@ -16,16 +33,37 @@ enum ScannerEngine {
         "Library/Application Support/MobileSync",
     ]
 
+    /// 常见通用短名称，避免仅凭应用名误匹配其他软件的数据目录
+    private static let genericAppNames: Set<String> = [
+        "app", "code", "notes", "helper", "mail", "music", "photos", "books", "news", "home", "tools", "client",
+    ]
+
+    private static func normalizedLowerPath(_ path: String) -> String {
+        URL(fileURLWithPath: path).standardizedFileURL.path.lowercased()
+    }
+
+    private static func resolvedLowerPath(_ path: String) -> String {
+        URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL.path.lowercased()
+    }
+
     static func isProtected(path: String) -> Bool {
-        let home = FileManager.default.homeDirectoryForCurrentUser.path
-        let standardized = URL(fileURLWithPath: path).standardizedFileURL.path
-        if standardized == "/" || standardized == home || standardized == "\(home)/Library" {
-            return true
-        }
-        for sub in protectedSubpaths {
-            let full = "\(home)/\(sub)"
-            if standardized == full || standardized.hasPrefix(full + "/") {
+        let homeStd = normalizedLowerPath(FileManager.default.homeDirectoryForCurrentUser.path)
+        let homeRes = resolvedLowerPath(FileManager.default.homeDirectoryForCurrentUser.path)
+        let candidates = Set([normalizedLowerPath(path), resolvedLowerPath(path)])
+
+        for candidate in candidates {
+            if candidate == "/" || candidate == homeStd || candidate == homeRes
+                || candidate == "\(homeStd)/library" || candidate == "\(homeRes)/library" {
                 return true
+            }
+            for sub in protectedSubpaths {
+                let subLower = sub.lowercased()
+                let fullStd = "\(homeStd)/\(subLower)"
+                let fullRes = "\(homeRes)/\(subLower)"
+                if candidate == fullStd || candidate.hasPrefix(fullStd + "/")
+                    || candidate == fullRes || candidate.hasPrefix(fullRes + "/") {
+                    return true
+                }
             }
         }
         return false
@@ -41,13 +79,18 @@ enum ScannerEngine {
         return (try? FileManager.default.contentsOfDirectory(atPath: probePath)) != nil
     }
 
-    /// 扫描可清理条目（纯原生 Swift，支持实时进度与 Task 取消）
+    /// 扫描可清理条目（纯原生 Swift，支持实时进度与毫秒级取消）
     static func scanCleanableItems(
+        cancellationToken: ScanCancellationToken? = nil,
         onProgress: (@Sendable (Double, String) -> Void)? = nil
     ) -> [CleanItem] {
         let fm = FileManager.default
         let home = fm.homeDirectoryForCurrentUser.path
         var results: [CleanItem] = []
+
+        func isCancelled() -> Bool {
+            cancellationToken?.isCancelled == true || Task.isCancelled
+        }
 
         let cacheEntries = ((try? fm.contentsOfDirectory(atPath: "\(home)/Library/Caches")) ?? [])
             .filter { !$0.hasPrefix(".") }
@@ -74,6 +117,9 @@ enum ScannerEngine {
             ("Cursor 历史日志", "\(home)/Library/Application Support/Cursor/logs", .safe, "Cursor 运行诊断日志，可安全清理。"),
         ]
 
+        // 去重集合：避免 ~/Library/Caches/Homebrew、pip 等专项目录被重复统计导致空间虚高与列表 ID 冲突
+        let dedicatedPaths = Set((devTargets.map(\.1) + aiTargets.map(\.1)).map { normalizedLowerPath($0) })
+
         let totalSteps = max(1, cacheEntries.count + logEntries.count + devTargets.count + aiTargets.count + 1)
         var completedSteps = 0
 
@@ -86,12 +132,13 @@ enum ScannerEngine {
         // 1. 用户缓存子目录（~/Library/Caches）
         let userCaches = "\(home)/Library/Caches"
         for entry in cacheEntries {
-            if Task.isCancelled { return results }
+            if isCancelled() { return results }
             report("用户缓存：\(entry)")
             let fullPath = "\(userCaches)/\(entry)"
+            guard !dedicatedPaths.contains(normalizedLowerPath(fullPath)) else { continue }
             guard !isProtected(path: fullPath) else { continue }
-            let size = directoryOrFileSize(atPath: fullPath)
-            guard size >= 512 * 1024 else { continue }
+            let size = directoryOrFileSize(atPath: fullPath, cancellationToken: cancellationToken)
+            guard !isCancelled(), size >= 512 * 1024 else { continue }
             let isApple = entry.hasPrefix("com.apple.")
             results.append(CleanItem(
                 id: fullPath,
@@ -108,12 +155,13 @@ enum ScannerEngine {
         // 2. 用户日志（~/Library/Logs）
         let userLogs = "\(home)/Library/Logs"
         for entry in logEntries {
-            if Task.isCancelled { return results }
+            if isCancelled() { return results }
             report("应用日志：\(entry)")
             let fullPath = "\(userLogs)/\(entry)"
+            guard !dedicatedPaths.contains(normalizedLowerPath(fullPath)) else { continue }
             guard !isProtected(path: fullPath) else { continue }
-            let size = directoryOrFileSize(atPath: fullPath)
-            guard size >= 256 * 1024 else { continue }
+            let size = directoryOrFileSize(atPath: fullPath, cancellationToken: cancellationToken)
+            guard !isCancelled(), size >= 256 * 1024 else { continue }
             results.append(CleanItem(
                 id: fullPath,
                 name: "日志 · \(entry)",
@@ -128,11 +176,11 @@ enum ScannerEngine {
 
         // 3. 开发工具缓存
         for (title, path, risk, desc) in devTargets {
-            if Task.isCancelled { return results }
+            if isCancelled() { return results }
             report("开发缓存：\(title)")
             guard fm.fileExists(atPath: path), !isProtected(path: path) else { continue }
-            let size = directoryOrFileSize(atPath: path)
-            guard size >= 512 * 1024 else { continue }
+            let size = directoryOrFileSize(atPath: path, cancellationToken: cancellationToken)
+            guard !isCancelled(), size >= 512 * 1024 else { continue }
             results.append(CleanItem(
                 id: path,
                 name: title,
@@ -147,11 +195,11 @@ enum ScannerEngine {
 
         // 4. 本地 AI 工具缓存（默认保护模型权重，标为谨慎）
         for (title, path, risk, desc) in aiTargets {
-            if Task.isCancelled { return results }
+            if isCancelled() { return results }
             report("AI 工具缓存：\(title)")
             guard fm.fileExists(atPath: path), !isProtected(path: path) else { continue }
-            let size = directoryOrFileSize(atPath: path)
-            guard size >= 512 * 1024 else { continue }
+            let size = directoryOrFileSize(atPath: path, cancellationToken: cancellationToken)
+            guard !isCancelled(), size >= 512 * 1024 else { continue }
             results.append(CleanItem(
                 id: path,
                 name: title,
@@ -165,11 +213,11 @@ enum ScannerEngine {
         }
 
         // 5. 废纸篓统计
-        if !Task.isCancelled {
+        if !isCancelled() {
             report("统计系统废纸篓")
             let trashPath = "\(home)/.Trash"
-            let trashSize = directoryOrFileSize(atPath: trashPath)
-            if trashSize > 0 {
+            let trashSize = directoryOrFileSize(atPath: trashPath, cancellationToken: cancellationToken)
+            if !isCancelled(), trashSize > 0 {
                 results.append(CleanItem(
                     id: trashPath,
                     name: "系统废纸篓当前占用",
@@ -206,38 +254,73 @@ enum ScannerEngine {
 
         var apps: [InstalledAppInfo] = []
 
+        let selfBundleId = Bundle.main.bundleIdentifier?.lowercased()
+        let selfAppPath = normalizedLowerPath(Bundle.main.bundlePath)
+
         for entry in entries where entry.hasSuffix(".app") {
             let appPath = "\(appsDir)/\(entry)"
+            // 跳过 ClearSpark 自身，防止误卸载
+            if normalizedLowerPath(appPath) == selfAppPath || entry.lowercased() == "clearspark.app" {
+                continue
+            }
+
             let bundle = Bundle(path: appPath)
             let bundleId = bundle?.bundleIdentifier
             let displayName = (bundle?.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String)
                 ?? (bundle?.object(forInfoDictionaryKey: "CFBundleName") as? String)
                 ?? entry.replacingOccurrences(of: ".app", with: "")
 
-            // 跳过系统自带核心应用，避免误卸载
-            if let bid = bundleId, bid.hasPrefix("com.apple.") {
-                continue
+            // 跳过系统自带核心应用及自身 Bundle ID，避免误卸载
+            if let bid = bundleId {
+                let lowerBid = bid.lowercased()
+                if lowerBid.hasPrefix("com.apple.") || lowerBid == selfBundleId {
+                    continue
+                }
             }
 
             let appSize = directoryOrFileSize(atPath: appPath)
             var leftovers: [AppLeftoverItem] = []
 
-            let candidateNames = Set([displayName, entry.replacingOccurrences(of: ".app", with: ""), bundleId].compactMap { $0 })
+            let rawCandidates: [(String, Bool)] = [
+                (bundleId ?? "", true),
+                (displayName, false),
+                (entry.replacingOccurrences(of: ".app", with: ""), false),
+            ]
+            var candidateNames: [String] = []
+            for (raw, isBundleId) in rawCandidates {
+                let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                // 防路径遍历：拒绝空值、包含路径分隔符或父目录跳转的字段
+                guard !trimmed.isEmpty,
+                      !trimmed.contains("/"),
+                      !trimmed.contains("\\"),
+                      !trimmed.contains(".."),
+                      !trimmed.hasPrefix(".") else { continue }
+                if !isBundleId {
+                    let lower = trimmed.lowercased()
+                    guard trimmed.count >= 4, !genericAppNames.contains(lower) else { continue }
+                }
+                if !candidateNames.contains(trimmed) {
+                    candidateNames.append(trimmed)
+                }
+            }
 
             for (label, base) in searchBases {
-                for name in candidateNames where !name.isEmpty {
+                let normalizedBase = normalizedLowerPath(base)
+                for name in candidateNames {
                     let candidates = label == "偏好设置" ? ["\(base)/\(name).plist"] : ["\(base)/\(name)"]
                     for path in candidates {
-                        if fm.fileExists(atPath: path), !isProtected(path: path) {
-                            let size = directoryOrFileSize(atPath: path)
-                            if size > 0, !leftovers.contains(where: { $0.path == path }) {
-                                leftovers.append(AppLeftoverItem(
-                                    id: path,
-                                    label: label,
-                                    path: path,
-                                    sizeBytes: size
-                                ))
-                            }
+                        // 二次校验结果路径严格位于预期父目录下，且未命中安全护栏
+                        guard normalizedLowerPath(path).hasPrefix(normalizedBase + "/"),
+                              fm.fileExists(atPath: path),
+                              !isProtected(path: path) else { continue }
+                        let size = directoryOrFileSize(atPath: path)
+                        if size > 0, !leftovers.contains(where: { $0.path == path }) {
+                            leftovers.append(AppLeftoverItem(
+                                id: path,
+                                label: label,
+                                path: path,
+                                sizeBytes: size
+                            ))
                         }
                     }
                 }
@@ -269,8 +352,14 @@ enum ScannerEngine {
                 continue
             }
             guard fm.fileExists(atPath: path) else { continue }
-            let size = directoryOrFileSize(atPath: path)
             let url = URL(fileURLWithPath: path)
+            // 若目标为符号链接，跳过以防误触链接目标
+            if let values = try? url.resourceValues(forKeys: [.isSymbolicLinkKey]),
+               values.isSymbolicLink == true {
+                failed.append("\(url.lastPathComponent)（符号链接已跳过保护）")
+                continue
+            }
+            let size = directoryOrFileSize(atPath: path)
             do {
                 try fm.trashItem(at: url, resultingItemURL: nil)
                 freed += size
@@ -283,7 +372,10 @@ enum ScannerEngine {
         return CleanupSummary(freedBytes: freed, successCount: successCount, failedPaths: failed)
     }
 
-    static func directoryOrFileSize(atPath path: String) -> Int64 {
+    static func directoryOrFileSize(
+        atPath path: String,
+        cancellationToken: ScanCancellationToken? = nil
+    ) -> Int64 {
         let fm = FileManager.default
         var isDir: ObjCBool = false
         guard fm.fileExists(atPath: path, isDirectory: &isDir) else { return 0 }
@@ -307,7 +399,7 @@ enum ScannerEngine {
         var counter = 0
         for case let fileURL as URL in enumerator {
             counter += 1
-            if counter & 255 == 0 && Task.isCancelled {
+            if counter & 255 == 0 && (cancellationToken?.isCancelled == true || Task.isCancelled) {
                 return total
             }
             guard let values = try? fileURL.resourceValues(forKeys: Set(keys)),

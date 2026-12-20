@@ -86,10 +86,18 @@ struct InstalledAppInfo: Identifiable, Sendable, Hashable {
     let bundleIdentifier: String?
     let appPath: String
     let appSizeBytes: Int64
-    let leftovers: [AppLeftoverItem]
+    var leftovers: [AppLeftoverItem]
 
     var totalSizeBytes: Int64 {
         appSizeBytes + leftovers.reduce(0) { $0 + $1.sizeBytes }
+    }
+
+    var selectedLeftoversCount: Int {
+        leftovers.filter(\.isSelected).count
+    }
+
+    var selectedTotalSizeBytes: Int64 {
+        appSizeBytes + leftovers.filter(\.isSelected).reduce(0) { $0 + $1.sizeBytes }
     }
 
     var formattedAppSize: String {
@@ -98,6 +106,10 @@ struct InstalledAppInfo: Identifiable, Sendable, Hashable {
 
     var formattedTotalSize: String {
         ByteCountFormatter.string(fromByteCount: totalSizeBytes, countStyle: .file)
+    }
+
+    var formattedSelectedTotalSize: String {
+        ByteCountFormatter.string(fromByteCount: selectedTotalSizeBytes, countStyle: .file)
     }
 }
 

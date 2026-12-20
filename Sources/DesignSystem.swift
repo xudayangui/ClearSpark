@@ -77,6 +77,7 @@ enum CSTheme {
 
 struct CSPrimaryButtonStyle: ButtonStyle {
     var destructive: Bool = false
+    @Environment(\.isEnabled) private var isEnabled
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
@@ -88,11 +89,13 @@ struct CSPrimaryButtonStyle: ButtonStyle {
                     .fill(destructive ? CSTheme.danger : CSTheme.accent)
             )
             .foregroundStyle(destructive ? Color.white : CSTheme.accentForeground)
-            .opacity(configuration.isPressed ? 0.82 : 1.0)
+            .opacity(!isEnabled ? 0.42 : (configuration.isPressed ? 0.82 : 1.0))
     }
 }
 
 struct CSSecondaryButtonStyle: ButtonStyle {
+    @Environment(\.isEnabled) private var isEnabled
+
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .font(.system(size: 12.5, weight: .medium))
@@ -100,13 +103,14 @@ struct CSSecondaryButtonStyle: ButtonStyle {
             .padding(.vertical, 6)
             .background(
                 RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    .fill(configuration.isPressed ? CSTheme.hoverFill : CSTheme.surfaceElevated)
+                    .fill((isEnabled && configuration.isPressed) ? CSTheme.hoverFill : CSTheme.surfaceElevated)
             )
             .overlay(
                 RoundedRectangle(cornerRadius: 7, style: .continuous)
                     .strokeBorder(CSTheme.hairline, lineWidth: 1)
             )
-            .foregroundStyle(.primary)
+            .foregroundStyle(isEnabled ? Color.primary : Color.secondary.opacity(0.6))
+            .opacity(isEnabled ? 1.0 : 0.65)
     }
 }
 
@@ -209,6 +213,7 @@ struct CSRiskBadge: View {
         .padding(.vertical, 2)
         .background(tint.opacity(0.13), in: Capsule())
         .foregroundStyle(tint)
+        .fixedSize()
     }
 }
 

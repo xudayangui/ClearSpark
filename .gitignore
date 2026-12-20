@@ -1,14 +1,6 @@
-# 构建产物与打包文件
-*.app
+*.app/
 *.dmg
-*.pkg
-*.iconset
-.AppIcon.iconset/
-AppIcon.iconset/
-.build/
-DerivedData/
-
-# macOS 系统文件
+*.zip
+*.iconset/
+dist/
 .DS_Store
-._*
-*.swp

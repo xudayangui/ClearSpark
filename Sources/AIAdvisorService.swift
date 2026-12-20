@@ -1,4 +1,43 @@
 import Foundation
+import Security
+
+private enum KeychainStore {
+    private static let service = "io.clearspark.app"
+    private static let account = "ai.apiKey"
+
+    static func loadAPIKey() -> String {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne,
+        ]
+        var item: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &item)
+        guard status == errSecSuccess,
+              let data = item as? Data,
+              let value = String(data: data, encoding: .utf8) else {
+            return ""
+        }
+        return value
+    }
+
+    static func saveAPIKey(_ value: String) {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+        ]
+        SecItemDelete(query as CFDictionary)
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let data = trimmed.data(using: .utf8) else { return }
+        var attrs = query
+        attrs[kSecValueData as String] = data
+        attrs[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        SecItemAdd(attrs as CFDictionary, nil)
+    }
+}
 
 enum AIProviderPreset: String, CaseIterable, Identifiable, Sendable {
     case ollama = "本地 Ollama（免费离线）"
@@ -48,7 +87,16 @@ struct AIConfig: Sendable {
         let preset = AIProviderPreset(rawValue: presetRaw) ?? .ollama
         let url = defaults.string(forKey: urlKey) ?? preset.defaultBaseURL
         let model = defaults.string(forKey: modelKey) ?? preset.defaultModel
-        let key = defaults.string(forKey: apiKeyKey) ?? ""
+
+        // 优先从 macOS Keychain 读取密钥；若旧版本曾在 UserDefaults 存过明文，自动迁移并清除
+        var key = KeychainStore.loadAPIKey()
+        if let legacyKey = defaults.string(forKey: apiKeyKey), !legacyKey.isEmpty {
+            if key.isEmpty {
+                key = legacyKey
+                KeychainStore.saveAPIKey(legacyKey)
+            }
+            defaults.removeObject(forKey: apiKeyKey)
+        }
         return AIConfig(preset: preset, endpointURL: url, modelName: model, apiKey: key)
     }
 
@@ -57,25 +105,35 @@ struct AIConfig: Sendable {
         defaults.set(preset.rawValue, forKey: Self.presetKey)
         defaults.set(endpointURL, forKey: Self.urlKey)
         defaults.set(modelName, forKey: Self.modelKey)
-        defaults.set(apiKey, forKey: Self.apiKeyKey)
+        defaults.removeObject(forKey: Self.apiKeyKey)
+        KeychainStore.saveAPIKey(apiKey)
     }
 }
 
 enum AIAdvisorError: LocalizedError {
     case invalidURL
+    case insecureRemoteURL
     case missingAPIKey
+    case connectionFailed(String)
     case httpError(Int, String)
+    case responseTooLarge
     case invalidResponse
 
     var errorDescription: String? {
         switch self {
         case .invalidURL:
-            return "API 地址格式无效，请检查设置。"
+            return "API 地址格式无效，请检查模型设置。"
+        case .insecureRemoteURL:
+            return "出于密钥安全考虑，非本机地址仅支持 HTTPS（https://）协议。"
         case .missingAPIKey:
             return "当前所选云端服务需要填写 API Key（若想免费本地运行，可切换为「本地 Ollama」）。"
+        case let .connectionFailed(detail):
+            return detail
         case let .httpError(code, body):
-            let preview = String(body.prefix(180))
+            let preview = String(body.prefix(160))
             return "请求失败（HTTP \(code)）：\(preview)"
+        case .responseTooLarge:
+            return "模型返回数据超出安全上限，请检查接口地址是否正确。"
         case .invalidResponse:
             return "未能解析模型返回的内容，请确认接口兼容 OpenAI Chat Completions 格式。"
         }
@@ -103,10 +161,60 @@ enum AIAdvisorService {
         let choices: [Choice]
     }
 
+    private struct OllamaTagsResponse: Decodable {
+        struct Model: Decodable {
+            let name: String
+        }
+        let models: [Model]
+    }
+
+    private static func isLoopbackHost(_ host: String?) -> Bool {
+        guard let lower = host?.lowercased() else { return false }
+        return lower == "localhost" || lower == "127.0.0.1" || lower == "::1"
+    }
+
+    static func fetchOllamaModels(endpointURL: String) async throws -> [String] {
+        let trimmed = endpointURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let base = URL(string: trimmed),
+              let scheme = base.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let host = base.host else {
+            throw AIAdvisorError.invalidURL
+        }
+        var comps = URLComponents()
+        comps.scheme = scheme
+        comps.host = host
+        comps.port = base.port
+        comps.path = "/api/tags"
+        guard let tagsURL = comps.url else { throw AIAdvisorError.invalidURL }
+
+        var request = URLRequest(url: tagsURL)
+        request.timeoutInterval = 5
+        let (data, response): (Data, URLResponse)
+        do {
+            (data, response) = try await URLSession.shared.data(for: request)
+        } catch {
+            throw AIAdvisorError.connectionFailed("未检测到运行中的本地 Ollama 服务（默认端口 11434）。请先启动 Ollama，或切换至 DeepSeek / OpenAI。")
+        }
+        guard let http = response as? HTTPURLResponse, (200 ... 299).contains(http.statusCode) else {
+            throw AIAdvisorError.invalidResponse
+        }
+        let decoded = try JSONDecoder().decode(OllamaTagsResponse.self, from: data)
+        return decoded.models.map(\.name)
+    }
+
     static func analyze(item: CleanItem, config: AIConfig) async throws -> String {
         let trimmedURL = config.endpointURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let url = URL(string: trimmedURL) else {
+        guard let url = URL(string: trimmedURL),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              url.host != nil else {
             throw AIAdvisorError.invalidURL
+        }
+
+        let isLocal = isLoopbackHost(url.host)
+        if !isLocal && scheme != "https" {
+            throw AIAdvisorError.insecureRemoteURL
         }
 
         let trimmedKey = config.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -118,7 +226,7 @@ enum AIAdvisorService {
         request.httpMethod = "POST"
         request.timeoutInterval = 35
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        if !trimmedKey.isEmpty {
+        if config.preset.requiresAPIKey && !trimmedKey.isEmpty {
             request.setValue("Bearer \(trimmedKey)", forHTTPHeaderField: "Authorization")
         }
 
@@ -150,16 +258,39 @@ enum AIAdvisorService {
         )
         request.httpBody = try JSONEncoder().encode(payload)
 
-        let (data, response) = try await URLSession.shared.data(for: request)
+        let (data, response): (Data, URLResponse)
+        do {
+            (data, response) = try await URLSession.shared.data(for: request)
+        } catch let urlErr as URLError {
+            if urlErr.code == .cancelled {
+                throw CancellationError()
+            }
+            if isLocal {
+                throw AIAdvisorError.connectionFailed("无法连接本地 Ollama（\(trimmedURL)）。请确认已启动 Ollama 且已下载模型「\(config.modelName)」，或点下方切换至云端模型 / 复制提示词。")
+            }
+            if urlErr.code == .timedOut {
+                throw AIAdvisorError.connectionFailed("模型响应超时（超过 35 秒），请检查网络连接或更换更快的模型。")
+            }
+            throw AIAdvisorError.connectionFailed("网络连接失败：\(urlErr.localizedDescription)")
+        }
+
         guard let http = response as? HTTPURLResponse else {
             throw AIAdvisorError.invalidResponse
+        }
+        guard data.count <= 2 * 1024 * 1024 else {
+            throw AIAdvisorError.responseTooLarge
         }
         guard (200 ... 299).contains(http.statusCode) else {
             let errBody = String(data: data, encoding: .utf8) ?? ""
             throw AIAdvisorError.httpError(http.statusCode, errBody)
         }
 
-        let decoded = try JSONDecoder().decode(ChatResponse.self, from: data)
+        let decoded: ChatResponse
+        do {
+            decoded = try JSONDecoder().decode(ChatResponse.self, from: data)
+        } catch {
+            throw AIAdvisorError.invalidResponse
+        }
         guard let text = decoded.choices.first?.message.content?.trimmingCharacters(in: .whitespacesAndNewlines),
               !text.isEmpty else {
             throw AIAdvisorError.invalidResponse

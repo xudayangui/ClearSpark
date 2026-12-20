@@ -17,11 +17,14 @@ final class ClearSparkViewModel: ObservableObject {
     @Published var isCleaning: Bool = false
     @Published var selectedCategoryFilter: CleanCategory? = nil
     @Published var lastSummary: CleanupSummary? = nil
+    @Published var showFailedDetails: Bool = false
     @Published var showCleanConfirm: Bool = false
 
     // 应用卸载状态
     @Published var installedApps: [InstalledAppInfo] = []
     @Published var isScanningApps: Bool = false
+    @Published var isUninstalling: Bool = false
+    @Published var lastUninstallSummary: CleanupSummary? = nil
     @Published var appSearchText: String = ""
     @Published var selectedAppId: String? = nil
     @Published var showUninstallConfirm: Bool = false
@@ -33,6 +36,8 @@ final class ClearSparkViewModel: ObservableObject {
     @Published var isAnalyzingAI: Bool = false
     @Published var aiErrorText: String? = nil
     @Published var showAISettings: Bool = false
+    @Published var ollamaDetectedModels: [String] = []
+    @Published var isDetectingOllama: Bool = false
     @Published var hoveredActionId: String? = nil
     @Published var hoveredCleanItemId: String? = nil
     @Published var copiedToast: String? = nil
@@ -40,6 +45,9 @@ final class ClearSparkViewModel: ObservableObject {
     private let monitor = SystemMonitor()
     private var monitorTask: Task<Void, Never>?
     private var scanTask: Task<Void, Never>?
+    private var scanToken: ScanCancellationToken?
+    private var scanGeneration: UInt64 = 0
+    private var aiTask: Task<Void, Never>?
 
     init() {
         startMonitoring()
@@ -80,6 +88,12 @@ final class ClearSparkViewModel: ObservableObject {
         return aiResultsByPath[path]
     }
 
+    /// 始终与 cleanItems 中的最新勾选状态保持同步
+    var currentInspectedCleanItem: CleanItem? {
+        guard let item = inspectedItem else { return nil }
+        return cleanItems.first(where: { $0.id == item.id }) ?? item
+    }
+
     func startMonitoring() {
         guard monitorTask == nil else { return }
         let mon = monitor
@@ -110,32 +124,44 @@ final class ClearSparkViewModel: ObservableObject {
         scanProgress = 0
         scanStatusText = "正在初始化扫描目录..."
         lastSummary = nil
+        showFailedDetails = false
+
+        scanGeneration &+= 1
+        let gen = scanGeneration
+        let token = ScanCancellationToken()
+        scanToken = token
 
         let progressHandler: @Sendable (Double, String) -> Void = { [weak self] progress, label in
+            guard !token.isCancelled else { return }
             Task { @MainActor in
-                self?.scanProgress = progress
-                self?.scanStatusText = label
+                guard let self, self.scanGeneration == gen, self.isScanningClean, !token.isCancelled else { return }
+                self.scanProgress = progress
+                self.scanStatusText = label
             }
         }
 
         scanTask = Task { [weak self] in
             let items = await Task.detached(priority: .userInitiated) {
-                ScannerEngine.scanCleanableItems(onProgress: progressHandler)
+                ScannerEngine.scanCleanableItems(cancellationToken: token, onProgress: progressHandler)
             }.value
-            let cancelled = Task.isCancelled
-            guard let self else { return }
+            let cancelled = token.isCancelled || Task.isCancelled
+            guard let self, self.scanGeneration == gen else { return }
             self.cleanItems = items
             self.isScanningClean = false
             self.scanTask = nil
+            self.scanToken = nil
             self.scanStatusText = cancelled ? "已取消扫描（保留已扫描结果）" : "扫描完成"
             self.refreshSystemStatus()
-            if self.inspectedItem == nil {
+            if let current = self.inspectedItem, !items.contains(where: { $0.id == current.id }) {
+                self.inspectedItem = items.first
+            } else if self.inspectedItem == nil {
                 self.inspectedItem = items.first
             }
         }
     }
 
     func cancelSmartScan() {
+        scanToken?.cancel()
         scanTask?.cancel()
         scanStatusText = "正在取消..."
     }
@@ -162,6 +188,7 @@ final class ClearSparkViewModel: ObservableObject {
         let paths = selectedCleanItems.map(\.path)
         guard !paths.isEmpty, !isCleaning else { return }
         isCleaning = true
+        showFailedDetails = false
         Task.detached(priority: .userInitiated) { [weak self] in
             let summary = ScannerEngine.moveToTrash(paths: paths)
             let updatedItems = ScannerEngine.scanCleanableItems()
@@ -170,6 +197,9 @@ final class ClearSparkViewModel: ObservableObject {
                 self.lastSummary = summary
                 self.cleanItems = updatedItems
                 self.isCleaning = false
+                if let current = self.inspectedItem, !updatedItems.contains(where: { $0.id == current.id }) {
+                    self.inspectedItem = updatedItems.first
+                }
                 self.refreshSystemStatus()
             }
         }
@@ -184,59 +214,144 @@ final class ClearSparkViewModel: ObservableObject {
                 guard let self else { return }
                 self.installedApps = apps
                 self.isScanningApps = false
-                if self.selectedAppId == nil {
+                if let sel = self.selectedAppId, !apps.contains(where: { $0.id == sel }) {
+                    self.selectedAppId = apps.first?.id
+                } else if self.selectedAppId == nil {
                     self.selectedAppId = apps.first?.id
                 }
             }
         }
     }
 
+    func toggleLeftover(appId: String, leftoverId: String) {
+        guard let appIdx = installedApps.firstIndex(where: { $0.id == appId }),
+              let itemIdx = installedApps[appIdx].leftovers.firstIndex(where: { $0.id == leftoverId }) else { return }
+        installedApps[appIdx].leftovers[itemIdx].isSelected.toggle()
+    }
+
     func uninstallSelectedApp() {
-        guard let app = selectedApp else { return }
+        guard !isUninstalling, let app = selectedApp else { return }
+
+        // 检查目标应用是否正在运行，防止误卸载导致进程崩溃或配置被重新写回
+        if let bid = app.bundleIdentifier,
+           !NSRunningApplication.runningApplications(withBundleIdentifier: bid).isEmpty {
+            let msg = "「\(app.name)」当前正在运行，请先退出该应用后再执行卸载。"
+            lastUninstallSummary = CleanupSummary(freedBytes: 0, successCount: 0, failedPaths: [msg])
+            showToast(msg)
+            return
+        }
+
+        isUninstalling = true
+        lastUninstallSummary = nil
+        let appName = app.name
         let paths = [app.appPath] + app.leftovers.filter(\.isSelected).map(\.path)
         Task.detached(priority: .userInitiated) { [weak self] in
             let summary = ScannerEngine.moveToTrash(paths: paths)
             let updatedApps = ScannerEngine.scanInstalledApps()
             await MainActor.run { [weak self] in
                 guard let self else { return }
-                self.lastSummary = summary
+                self.isUninstalling = false
+                self.lastUninstallSummary = summary
                 self.installedApps = updatedApps
                 self.selectedAppId = updatedApps.first?.id
                 self.refreshSystemStatus()
+                if summary.successCount > 0 {
+                    self.showToast("已将「\(appName)」及相关 \(summary.successCount) 项移入废纸篓")
+                } else {
+                    self.showToast("未能移入废纸篓，请查看跳过原因")
+                }
             }
         }
     }
 
+    func inspectItemForAI(_ item: CleanItem) {
+        aiTask?.cancel()
+        aiTask = nil
+        isAnalyzingAI = false
+        aiErrorText = nil
+        inspectedItem = item
+        selectedTab = .aiAdvisor
+    }
+
     func applyAIPreset(_ preset: AIProviderPreset) {
+        let switchedCloudProvider = aiConfig.preset.requiresAPIKey && preset.requiresAPIKey && aiConfig.preset != preset
         aiConfig.preset = preset
         aiConfig.endpointURL = preset.defaultBaseURL
         aiConfig.modelName = preset.defaultModel
+        if switchedCloudProvider {
+            aiConfig.apiKey = ""
+        }
         aiConfig.save()
         aiErrorText = nil
     }
 
     func saveAIConfig() {
         aiConfig.save()
-        showToast("AI 引擎配置已保存到本机")
+        showToast("AI 引擎配置已安全保存到本机")
+    }
+
+    func detectOllamaModels() {
+        guard !isDetectingOllama else { return }
+        isDetectingOllama = true
+        let endpoint = aiConfig.endpointURL
+        Task { [weak self] in
+            do {
+                let models = try await AIAdvisorService.fetchOllamaModels(endpointURL: endpoint)
+                await MainActor.run {
+                    guard let self else { return }
+                    self.isDetectingOllama = false
+                    self.ollamaDetectedModels = models
+                    if models.isEmpty {
+                        self.showToast("已连接 Ollama，但本机尚未拉取任何模型（可运行 ollama pull qwen2.5:7b）")
+                    } else {
+                        if !models.contains(self.aiConfig.modelName), let first = models.first {
+                            self.aiConfig.modelName = first
+                            self.aiConfig.save()
+                        }
+                        self.showToast("已检测到 \(models.count) 个本机 Ollama 模型")
+                    }
+                }
+            } catch {
+                await MainActor.run {
+                    guard let self else { return }
+                    self.isDetectingOllama = false
+                    self.ollamaDetectedModels = []
+                    self.showToast(error.localizedDescription)
+                }
+            }
+        }
     }
 
     func runAIAnalysis(for item: CleanItem) {
-        guard !isAnalyzingAI else { return }
+        aiTask?.cancel()
         aiConfig.save()
         isAnalyzingAI = true
         aiErrorText = nil
         let configSnapshot = aiConfig
-        Task { [weak self] in
+        let targetPath = item.path
+        aiTask = Task { [weak self] in
             do {
                 let text = try await AIAdvisorService.analyze(item: item, config: configSnapshot)
+                guard !Task.isCancelled else { return }
                 await MainActor.run {
-                    self?.aiResultsByPath[item.path] = text
+                    guard let self else { return }
+                    self.aiResultsByPath[targetPath] = text
+                    if self.inspectedItem?.path == targetPath {
+                        self.isAnalyzingAI = false
+                    }
+                }
+            } catch is CancellationError {
+                await MainActor.run {
                     self?.isAnalyzingAI = false
                 }
             } catch {
+                guard !Task.isCancelled else { return }
                 await MainActor.run {
-                    self?.aiErrorText = error.localizedDescription
-                    self?.isAnalyzingAI = false
+                    guard let self else { return }
+                    if self.inspectedItem?.path == targetPath {
+                        self.aiErrorText = error.localizedDescription
+                        self.isAnalyzingAI = false
+                    }
                 }
             }
         }
@@ -244,6 +359,17 @@ final class ClearSparkViewModel: ObservableObject {
 
     func revealInFinder(_ path: String) {
         NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
+    }
+
+    func openTrash() {
+        let trashURL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".Trash")
+        NSWorkspace.shared.open(trashURL)
+    }
+
+    func openURL(_ urlString: String) {
+        if let url = URL(string: urlString) {
+            NSWorkspace.shared.open(url)
+        }
     }
 
     func openFullDiskAccessSettings() {

@@ -69,8 +69,8 @@ struct MenuBarMonitorView: View {
                     tint: vm.metrics.memoryRatio > 0.85 ? CSTheme.caution : CSTheme.safe
                 )
                 MenuBarMetricRow(
-                    title: "磁盘可用",
-                    detail: "\(vm.diskUsage.availableText) / \(vm.diskUsage.totalText)",
+                    title: "磁盘已用",
+                    detail: "\(vm.diskUsage.usedText) / \(vm.diskUsage.totalText)（剩 \(vm.diskUsage.availableText)）",
                     progress: vm.diskUsage.usedRatio,
                     tint: vm.diskUsage.usedRatio > 0.85 ? CSTheme.danger : CSTheme.accent
                 )
@@ -183,7 +183,7 @@ struct MainContentView: View {
                 .padding(.vertical, 10)
             }
         } detail: {
-            ZStack(alignment: .bottomTrailing) {
+            ZStack(alignment: .top) {
                 Group {
                     switch vm.selectedTab {
                     case .dashboard:
@@ -195,7 +195,7 @@ struct MainContentView: View {
                     case .aiAdvisor:
                         AIAdvisorView(vm: vm)
                     case .about:
-                        AboutView()
+                        AboutView(vm: vm)
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -213,11 +213,14 @@ struct MainContentView: View {
                     .background(.regularMaterial, in: Capsule())
                     .overlay(Capsule().strokeBorder(CSTheme.hairline, lineWidth: 1))
                     .shadow(color: .black.opacity(0.08), radius: 10, x: 0, y: 4)
-                    .padding(20)
+                    .padding(.top, 14)
                 }
             }
         }
         .onAppear {
+            vm.refreshSystemStatus()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             vm.refreshSystemStatus()
         }
     }
@@ -312,7 +315,7 @@ struct DashboardView: View {
                         Image(systemName: "lock.shield")
                             .font(.system(size: 15, weight: .medium))
                             .foregroundStyle(CSTheme.caution)
-                        Text("开启「完全磁盘访问权限」可覆盖更多系统与应用残留目录（未开启仍可安全扫描用户与开发缓存）。")
+                        Text("开启「完全磁盘访问权限」可覆盖更多系统与应用残留目录（授权后若状态未更新，请重启 ClearSpark）。")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                         Spacer()
@@ -349,7 +352,10 @@ struct DashboardView: View {
                                 vm.selectedTab = .smartClean
                                 if vm.cleanItems.isEmpty { vm.startSmartScan() }
                             }
-                            .onHover { vm.hoveredActionId = $0 ? "clean" : nil }
+                            .onHover { hovering in
+                                if hovering { vm.hoveredActionId = "clean" }
+                                else if vm.hoveredActionId == "clean" { vm.hoveredActionId = nil }
+                            }
 
                             Divider().padding(.leading, 56)
 
@@ -363,7 +369,10 @@ struct DashboardView: View {
                                 vm.selectedTab = .uninstaller
                                 if vm.installedApps.isEmpty { vm.startAppScan() }
                             }
-                            .onHover { vm.hoveredActionId = $0 ? "uninstall" : nil }
+                            .onHover { hovering in
+                                if hovering { vm.hoveredActionId = "uninstall" }
+                                else if vm.hoveredActionId == "uninstall" { vm.hoveredActionId = nil }
+                            }
 
                             Divider().padding(.leading, 56)
 
@@ -376,25 +385,33 @@ struct DashboardView: View {
                             ) {
                                 vm.selectedTab = .aiAdvisor
                             }
-                            .onHover { vm.hoveredActionId = $0 ? "ai" : nil }
+                            .onHover { hovering in
+                                if hovering { vm.hoveredActionId = "ai" }
+                                else if vm.hoveredActionId == "ai" { vm.hoveredActionId = nil }
+                            }
 
                             Divider().padding(.leading, 56)
 
                             CSActionRow(
                                 icon: "checkmark.shield",
-                                title: "硬编码安全护栏与开源合规",
-                                subtitle: "锁定桌面、文稿、照片库、SSH 密钥与钥匙串，绝不执行静默永久删除",
+                                title: "硬编码安全护栏与开源许可",
+                                subtitle: "锁定桌面、文稿、照片库、SSH 密钥与钥匙串，MIT 开源透明可审计",
                                 trailingMeta: "v1.0.0",
                                 isHovered: vm.hoveredActionId == "about"
                             ) {
                                 vm.selectedTab = .about
                             }
-                            .onHover { vm.hoveredActionId = $0 ? "about" : nil }
+                            .onHover { hovering in
+                                if hovering { vm.hoveredActionId = "about" }
+                                else if vm.hoveredActionId == "about" { vm.hoveredActionId = nil }
+                            }
                         }
                     }
                 }
             }
+            .frame(maxWidth: 960, alignment: .leading)
             .padding(CSTheme.pagePadding)
+            .frame(maxWidth: .infinity)
         }
     }
 }
@@ -478,24 +495,53 @@ struct SmartCleanView: View {
 
             // 清理结果横幅
             if let summary = vm.lastSummary {
-                HStack(spacing: 10) {
-                    Image(systemName: "checkmark.circle.fill")
-                        .foregroundStyle(CSTheme.safe)
-                    Text("已安全移入废纸篓 \(summary.successCount) 项，释放约 \(summary.formattedFreed)")
-                        .font(.callout.weight(.medium))
-                    if !summary.failedPaths.isEmpty {
-                        Text("（\(summary.failedPaths.count) 项因权限或保护跳过）")
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 10) {
+                        Image(systemName: summary.successCount > 0 ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                            .foregroundStyle(summary.successCount > 0 ? CSTheme.safe : CSTheme.caution)
+                        Text("已移入废纸篓 \(summary.successCount) 项（约 \(summary.formattedFreed)），清倒废纸篓后释放磁盘空间")
+                            .font(.callout.weight(.medium))
+                        if !summary.failedPaths.isEmpty {
+                            Button(vm.showFailedDetails ? "收起跳过详情" : "查看 \(summary.failedPaths.count) 项跳过原因") {
+                                vm.showFailedDetails.toggle()
+                            }
+                            .buttonStyle(.link)
                             .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    Button("关闭") { vm.lastSummary = nil }
+                        }
+                        Spacer()
+                        if summary.successCount > 0 {
+                            Button("打开废纸篓") { vm.openTrash() }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                        }
+                        if !summary.failedPaths.isEmpty && !vm.hasFullDiskAccess {
+                            Button("前往授权") { vm.openFullDiskAccessSettings() }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                        }
+                        Button("关闭") {
+                            vm.lastSummary = nil
+                            vm.showFailedDetails = false
+                        }
                         .buttonStyle(.borderless)
                         .font(.caption)
+                    }
+
+                    if vm.showFailedDetails && !summary.failedPaths.isEmpty {
+                        VStack(alignment: .leading, spacing: 3) {
+                            ForEach(summary.failedPaths, id: \.self) { reason in
+                                Text("• \(reason)")
+                                    .font(.caption.monospaced())
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .padding(.leading, 26)
+                        .padding(.top, 2)
+                    }
                 }
                 .padding(.horizontal, 20)
                 .padding(.vertical, 9)
-                .background(CSTheme.safe.opacity(0.09))
+                .background((summary.successCount > 0 ? CSTheme.safe : CSTheme.caution).opacity(0.09))
                 Divider()
             }
 
@@ -538,12 +584,14 @@ struct SmartCleanView: View {
                                 isHovered: vm.hoveredCleanItemId == item.id,
                                 onToggle: { vm.toggleItem(item) },
                                 onInspectAI: {
-                                    vm.inspectedItem = item
-                                    vm.selectedTab = .aiAdvisor
+                                    vm.inspectItemForAI(item)
                                 },
                                 onReveal: { vm.revealInFinder(item.path) }
                             )
-                            .onHover { vm.hoveredCleanItemId = $0 ? item.id : nil }
+                            .onHover { hovering in
+                                if hovering { vm.hoveredCleanItemId = item.id }
+                                else if vm.hoveredCleanItemId == item.id { vm.hoveredCleanItemId = nil }
+                            }
 
                             Divider()
                                 .padding(.leading, 52)
@@ -662,6 +710,11 @@ struct CleanItemRow: View {
         .padding(.vertical, 10)
         .background(isHovered ? CSTheme.hoverFill : Color.clear)
         .contentShape(Rectangle())
+        .onTapGesture {
+            if item.risk != .protected {
+                onToggle()
+            }
+        }
     }
 }
 
@@ -705,6 +758,14 @@ struct UninstallerView: View {
                         buttonTitle: "扫描应用",
                         action: { vm.startAppScan() }
                     )
+                } else if vm.filteredApps.isEmpty {
+                    CSEmptyState(
+                        icon: "magnifyingglass",
+                        title: "没有匹配的应用",
+                        description: "未找到名称或 Bundle ID 包含「\(vm.appSearchText)」的第三方应用。",
+                        buttonTitle: "清空搜索",
+                        action: { vm.appSearchText = "" }
+                    )
                 } else {
                     List(vm.filteredApps, selection: $vm.selectedAppId) { app in
                         HStack(spacing: 10) {
@@ -734,6 +795,33 @@ struct UninstallerView: View {
             // 右侧详情
             if let app = vm.selectedApp {
                 VStack(alignment: .leading, spacing: 0) {
+                    if let summary = vm.lastUninstallSummary {
+                        HStack(spacing: 10) {
+                            Image(systemName: summary.successCount > 0 ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                                .foregroundStyle(summary.successCount > 0 ? CSTheme.safe : CSTheme.caution)
+                            if summary.successCount > 0 {
+                                Text("已移入废纸篓 \(summary.successCount) 项（约 \(summary.formattedFreed)），清倒废纸篓后释放空间")
+                                    .font(.caption.weight(.medium))
+                            } else {
+                                Text(summary.failedPaths.first ?? "未能完成卸载")
+                                    .font(.caption.weight(.medium))
+                            }
+                            Spacer()
+                            if summary.successCount > 0 {
+                                Button("打开废纸篓") { vm.openTrash() }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.mini)
+                            }
+                            Button("关闭") { vm.lastUninstallSummary = nil }
+                                .buttonStyle(.borderless)
+                                .font(.caption)
+                        }
+                        .padding(.horizontal, 20)
+                        .padding(.vertical, 8)
+                        .background((summary.successCount > 0 ? CSTheme.safe : CSTheme.caution).opacity(0.09))
+                        Divider()
+                    }
+
                     HStack(spacing: 14) {
                         Image(nsImage: NSWorkspace.shared.icon(forFile: app.appPath))
                             .resizable()
@@ -753,20 +841,21 @@ struct UninstallerView: View {
                         Button {
                             vm.showUninstallConfirm = true
                         } label: {
-                            Label("移入废纸篓", systemImage: "trash")
+                            Label(vm.isUninstalling ? "正在卸载..." : "移入废纸篓", systemImage: "trash")
                         }
                         .buttonStyle(CSPrimaryButtonStyle(destructive: true))
+                        .disabled(vm.isUninstalling)
                     }
                     .padding(20)
 
                     Divider()
 
                     HStack {
-                        Text("包含文件清单")
+                        Text("包含文件清单（可取消勾选需要保留的配置）")
                             .font(.system(size: 13, weight: .semibold))
                             .foregroundStyle(.secondary)
                         Spacer()
-                        Text("共 \(1 + app.leftovers.count) 项 · 预计释放 \(app.formattedTotalSize)")
+                        Text("已选 \(1 + app.selectedLeftoversCount) / \(1 + app.leftovers.count) 项 · 预计移入 \(app.formattedSelectedTotalSize)")
                             .font(.caption.weight(.medium).monospacedDigit())
                             .foregroundStyle(.secondary)
                     }
@@ -778,6 +867,9 @@ struct UninstallerView: View {
 
                     List {
                         HStack(spacing: 10) {
+                            Image(systemName: "checkmark.circle.fill")
+                                .font(.system(size: 15))
+                                .foregroundStyle(CSTheme.accent.opacity(0.65))
                             Image(systemName: "app.badge")
                                 .foregroundStyle(CSTheme.accent)
                             Text("应用程序本体")
@@ -791,15 +883,31 @@ struct UninstallerView: View {
                             Text(app.formattedAppSize)
                                 .font(.callout.monospacedDigit())
                                 .frame(minWidth: 72, alignment: .trailing)
+                            Button {
+                                vm.revealInFinder(app.appPath)
+                            } label: {
+                                Image(systemName: "folder")
+                            }
+                            .buttonStyle(.borderless)
+                            .help("在访达中显示")
                         }
                         .padding(.vertical, 3)
 
                         ForEach(app.leftovers) { item in
                             HStack(spacing: 10) {
+                                Button {
+                                    vm.toggleLeftover(appId: app.id, leftoverId: item.id)
+                                } label: {
+                                    Image(systemName: item.isSelected ? "checkmark.circle.fill" : "circle")
+                                        .font(.system(size: 15))
+                                        .foregroundStyle(item.isSelected ? CSTheme.accent : Color.secondary.opacity(0.55))
+                                }
+                                .buttonStyle(.plain)
                                 Image(systemName: "doc.text")
                                     .foregroundStyle(.secondary)
                                 Text(item.label)
                                     .font(.system(size: 13))
+                                    .foregroundStyle(item.isSelected ? .primary : .secondary)
                                 Spacer()
                                 Text(item.path)
                                     .font(.caption.monospaced())
@@ -808,6 +916,7 @@ struct UninstallerView: View {
                                     .truncationMode(.middle)
                                 Text(item.formattedSize)
                                     .font(.callout.monospacedDigit())
+                                    .foregroundStyle(item.isSelected ? .primary : .secondary)
                                     .frame(minWidth: 72, alignment: .trailing)
                                 Button {
                                     vm.revealInFinder(item.path)
@@ -820,9 +929,10 @@ struct UninstallerView: View {
                             .padding(.vertical, 3)
                         }
                     }
+                    .scrollContentBackground(.hidden)
                 }
                 .confirmationDialog(
-                    "确认将「\(app.name)」及其 \(app.leftovers.count) 处残留移入废纸篓？",
+                    "确认将「\(app.name)」及已勾选的 \(app.selectedLeftoversCount) 处残留（约 \(app.formattedSelectedTotalSize)）移入废纸篓？",
                     isPresented: $vm.showUninstallConfirm,
                     titleVisibility: .visible
                 ) {
@@ -894,14 +1004,16 @@ struct AIAdvisorView: View {
                                     .foregroundStyle(.secondary)
                             }
 
-                            HStack(spacing: 8) {
-                                ForEach(AIProviderPreset.allCases) { preset in
-                                    CSCategoryChip(
-                                        title: preset.rawValue,
-                                        subtitle: nil,
-                                        isSelected: vm.aiConfig.preset == preset
-                                    ) {
-                                        vm.applyAIPreset(preset)
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 8) {
+                                    ForEach(AIProviderPreset.allCases) { preset in
+                                        CSCategoryChip(
+                                            title: preset.rawValue,
+                                            subtitle: nil,
+                                            isSelected: vm.aiConfig.preset == preset
+                                        ) {
+                                            vm.applyAIPreset(preset)
+                                        }
                                     }
                                 }
                             }
@@ -920,21 +1032,51 @@ struct AIAdvisorView: View {
                                         .font(.caption)
                                         .foregroundStyle(.secondary)
                                         .frame(width: 64, alignment: .trailing)
-                                    TextField("例如 qwen2.5:7b / deepseek-chat", text: $vm.aiConfig.modelName)
-                                        .textFieldStyle(.roundedBorder)
+                                    HStack(spacing: 8) {
+                                        TextField("例如 qwen2.5:7b / deepseek-chat", text: $vm.aiConfig.modelName)
+                                            .textFieldStyle(.roundedBorder)
+                                        if vm.aiConfig.preset == .ollama {
+                                            Button(vm.isDetectingOllama ? "检测中..." : "检测本机模型") {
+                                                vm.detectOllamaModels()
+                                            }
+                                            .buttonStyle(CSSecondaryButtonStyle())
+                                            .disabled(vm.isDetectingOllama)
+                                        }
+                                    }
                                 }
                                 GridRow {
                                     Text("API Key")
                                         .font(.caption)
                                         .foregroundStyle(.secondary)
                                         .frame(width: 64, alignment: .trailing)
-                                    SecureField(vm.aiConfig.preset == .ollama ? "本地 Ollama 无需填写" : "sk-...", text: $vm.aiConfig.apiKey)
+                                    SecureField(vm.aiConfig.preset == .ollama ? "本地 Ollama 无需填写" : "sk-...（加密存入系统钥匙串）", text: $vm.aiConfig.apiKey)
                                         .textFieldStyle(.roundedBorder)
+                                        .disabled(vm.aiConfig.preset == .ollama)
+                                }
+                            }
+
+                            if vm.aiConfig.preset == .ollama && !vm.ollamaDetectedModels.isEmpty {
+                                ScrollView(.horizontal, showsIndicators: false) {
+                                    HStack(spacing: 6) {
+                                        Text("本机可用模型：")
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                        ForEach(vm.ollamaDetectedModels, id: \.self) { model in
+                                            CSCategoryChip(
+                                                title: model,
+                                                subtitle: nil,
+                                                isSelected: vm.aiConfig.modelName == model
+                                            ) {
+                                                vm.aiConfig.modelName = model
+                                                vm.aiConfig.save()
+                                            }
+                                        }
+                                    }
                                 }
                             }
 
                             HStack {
-                                Text("本地已安装 Ollama 时无需 API Key 即可零成本离线运行。")
+                                Text("API Key 加密存储于 macOS 系统钥匙串；远端接口强制要求 HTTPS。")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                                 Spacer()
@@ -948,12 +1090,13 @@ struct AIAdvisorView: View {
                 }
 
                 // 当前目录分析主区域
-                if let item = vm.inspectedItem {
+                if let item = vm.currentInspectedCleanItem {
                     CSSurface(padding: 18) {
                         VStack(alignment: .leading, spacing: 14) {
                             HStack(spacing: 10) {
                                 Text(item.name)
                                     .font(.system(size: 16, weight: .semibold))
+                                    .lineLimit(1)
                                 CSRiskBadge(risk: item.risk)
                                 Spacer()
                                 Text(item.formattedSize)
@@ -979,23 +1122,35 @@ struct AIAdvisorView: View {
                                 Button {
                                     vm.runAIAnalysis(for: item)
                                 } label: {
-                                    Label(
-                                        vm.isAnalyzingAI ? "正在分析..." : "AI 实时分析（\(vm.aiConfig.modelName)）",
-                                        systemImage: "sparkles"
-                                    )
+                                    Label(vm.isAnalyzingAI ? "正在分析..." : "AI 实时分析", systemImage: "sparkles")
                                 }
                                 .buttonStyle(CSPrimaryButtonStyle())
                                 .disabled(vm.isAnalyzingAI)
+
+                                if item.risk != .protected {
+                                    Button {
+                                        vm.toggleItem(item)
+                                    } label: {
+                                        Label(
+                                            item.isSelected ? "已勾选（取消）" : "勾选待清理",
+                                            systemImage: item.isSelected ? "checkmark.circle.fill" : "circle"
+                                        )
+                                    }
+                                    .buttonStyle(CSSecondaryButtonStyle())
+                                }
 
                                 Button("在访达中打开") {
                                     vm.revealInFinder(item.path)
                                 }
                                 .buttonStyle(CSSecondaryButtonStyle())
 
-                                Button("切换模型") {
-                                    vm.showAISettings = true
-                                }
-                                .buttonStyle(CSSecondaryButtonStyle())
+                                Spacer()
+
+                                Text("当前模型：\(vm.aiConfig.modelName)")
+                                    .font(.caption.monospaced())
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
                             }
 
                             if vm.isAnalyzingAI {
@@ -1008,12 +1163,25 @@ struct AIAdvisorView: View {
                                 }
                                 .padding(.top, 2)
                             } else if let err = vm.aiErrorText {
-                                HStack(alignment: .top, spacing: 8) {
-                                    Image(systemName: "exclamationmark.triangle.fill")
-                                        .foregroundStyle(CSTheme.danger)
-                                    Text(err)
-                                        .font(.caption)
-                                        .foregroundStyle(CSTheme.danger)
+                                VStack(alignment: .leading, spacing: 8) {
+                                    HStack(alignment: .top, spacing: 8) {
+                                        Image(systemName: "exclamationmark.triangle.fill")
+                                            .foregroundStyle(CSTheme.danger)
+                                        Text(err)
+                                            .font(.caption)
+                                            .foregroundStyle(CSTheme.danger)
+                                    }
+                                    HStack(spacing: 8) {
+                                        Button("配置模型") {
+                                            vm.showAISettings = true
+                                        }
+                                        .buttonStyle(CSSecondaryButtonStyle())
+                                        Button("复制提示词去问其他 AI") {
+                                            vm.copyAIReviewPrompt(for: item)
+                                        }
+                                        .buttonStyle(CSSecondaryButtonStyle())
+                                    }
+                                    .padding(.leading, 22)
                                 }
                                 .padding(12)
                                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -1072,7 +1240,9 @@ struct AIAdvisorView: View {
                     }
                 }
             }
+            .frame(maxWidth: 960, alignment: .leading)
             .padding(CSTheme.pagePadding)
+            .frame(maxWidth: .infinity)
         }
     }
 }
@@ -1080,6 +1250,12 @@ struct AIAdvisorView: View {
 // MARK: - About & Compliance
 
 struct AboutView: View {
+    @ObservedObject var vm: ClearSparkViewModel
+
+    private let repoURL = "https://github.com/xudayangui/ClearSpark"
+    private let releaseURL = "https://github.com/xudayangui/ClearSpark/releases/latest"
+    private let issuesURL = "https://github.com/xudayangui/ClearSpark/issues"
+
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: CSTheme.sectionGap) {
@@ -1090,10 +1266,17 @@ struct AboutView: View {
                     VStack(alignment: .leading, spacing: 4) {
                         Text("ClearSpark")
                             .font(.system(size: 24, weight: .bold))
-                        Text("版本 1.0.0 · Bundle ID: com.dayangui.clearspark")
+                        Text("版本 1.0.0 · MIT Open Source · io.clearspark.app")
                             .font(.caption.monospaced())
                             .foregroundStyle(.secondary)
                     }
+                    Spacer()
+                    Button {
+                        vm.openURL(releaseURL)
+                    } label: {
+                        Label("检查新版下载", systemImage: "arrow.down.circle")
+                    }
+                    .buttonStyle(CSPrimaryButtonStyle())
                 }
 
                 CSSurface(padding: 16) {
@@ -1102,6 +1285,7 @@ struct AboutView: View {
                             .font(.system(size: 13.5, weight: .semibold))
                         Text("• 100% 原生 SwiftUI 构建，零终端依赖、零遥测、无后台静默上传。")
                         Text("• 所有删除动作默认通过 macOS 系统接口移入废纸篓，保障误删可恢复。")
+                        Text("• API Key 仅存储于本机 macOS 钥匙串，不落盘明文配置文件。")
                         Text("• 专为 macOS 日常用户、开发者与本地 AI 用户设计。")
                     }
                     .font(.callout)
@@ -1109,17 +1293,42 @@ struct AboutView: View {
                 }
 
                 CSSurface(padding: 16) {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text("开源合规与致谢")
+                    VStack(alignment: .leading, spacing: 12) {
+                        Text("开源许可与社区")
                             .font(.system(size: 13.5, weight: .semibold))
-                        Text("ClearSpark 当前版本为独立编写的原生 Swift 清理与监控引擎。项目早期原型探索阶段曾参考开源社区 macOS 清理工具的交互思路；若后续商业版本集成任何第三方 MIT / Apache 开源框架（如 Sparkle 自动更新框架），将在此处完整展示对应版权声明与许可协议全文。")
+                        Text("ClearSpark 以 MIT 协议完全开源，所有扫描与清理逻辑均公开可审计。欢迎前往 GitHub 下载最新发行版、提交功能建议或反馈问题。")
                             .font(.callout)
                             .foregroundStyle(.secondary)
                             .lineSpacing(3)
+
+                        HStack(spacing: 10) {
+                            Button {
+                                vm.openURL(repoURL)
+                            } label: {
+                                Label("GitHub 仓库", systemImage: "chevron.left.forwardslash.chevron.right")
+                            }
+                            .buttonStyle(CSSecondaryButtonStyle())
+
+                            Button {
+                                vm.openURL(releaseURL)
+                            } label: {
+                                Label("下载安装包 (.dmg)", systemImage: "arrow.down.doc")
+                            }
+                            .buttonStyle(CSSecondaryButtonStyle())
+
+                            Button {
+                                vm.openURL(issuesURL)
+                            } label: {
+                                Label("反馈问题", systemImage: "exclamationmark.bubble")
+                            }
+                            .buttonStyle(CSSecondaryButtonStyle())
+                        }
                     }
                 }
             }
+            .frame(maxWidth: 960, alignment: .leading)
             .padding(CSTheme.pagePadding)
+            .frame(maxWidth: .infinity)
         }
     }
 }
